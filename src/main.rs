@@ -7,10 +7,9 @@ use std::{
     fs,
     path::Path,
     str::FromStr,
-    sync::{mpsc::*, LazyLock},
+    sync::{LazyLock, mpsc::*},
     thread,
     time::Instant,
-    usize,
 };
 use utils::ARGS;
 use utils::*;
@@ -78,15 +77,19 @@ fn main() -> anyhow::Result<()> {
 
     if ARGS.output.is_none() {
         if ARGS.no_secret_key_logging {
-            warn!("No output dir given and you disabled secret key logging. You have no chance to save generated vanity keys.");
+            warn!(
+                "No output dir given and you disabled secret key logging. You have no chance to save generated vanity keys."
+            );
         } else {
             warn!("No output dir given. Generated vanity keys will not be saved.");
         }
     }
 
     if let Some(ref output_dir) = ARGS.output {
-        warn!("Output directory does not exist, creating it: {output_dir}");
-        fs::create_dir_all(output_dir)?;
+        if !Path::new(output_dir).is_dir() {
+            warn!("Output directory does not exist, creating it: {output_dir}");
+            fs::create_dir_all(output_dir)?;
+        }
     }
 
     let pattern = match &ARGS.pattern {
