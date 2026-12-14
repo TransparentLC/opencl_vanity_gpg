@@ -115,8 +115,6 @@ fn main() -> anyhow::Result<()> {
         _ => (),
     };
 
-    let mut vanity_key = VanitySecretKey::new(ARGS.cipher_suite, ARGS.user_id.clone(), &mut rng);
-
     // Set the initial timestamp for the key
     // Ensure we use the full timestamp value, not truncated
     let initial_timestamp = if start_timestamp > u32::MAX as i64 {
@@ -139,9 +137,15 @@ fn main() -> anyhow::Result<()> {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     );
 
-    vanity_key.edit_timestamp(initial_timestamp, &mut rng);
+    let mut candidate = VanityCandidate::new(
+        ARGS.cipher_suite,
+        ARGS.user_id.clone(),
+        initial_timestamp,
+        &mut rng,
+    );
 
-    let mut hashdata = manually_prepare_sha1(vanity_key.hashdata());
+    let mut hashdata = manually_prepare_sha1(candidate.hashdata());
+    let hashdata_len = hashdata.len();
 
     let (tx_hashdata, rx_hashdata) = channel::<Vec<u32>>();
     let (tx_result, rx_result) = channel::<Option<u32>>();
@@ -155,7 +159,7 @@ fn main() -> anyhow::Result<()> {
                 "#define __INJECTS__",
                 &[
                     format!("#define FILTER(h) ({filter})"),
-                    format!("#define CHUNK ({})", hashdata.len() / 16),
+                    format!("#define CHUNK ({})", hashdata_len / 16),
                     format!(
                         "#define FUTURE_MODE ({})",
                         if ARGS.future_timestamp { 1 } else { 0 }
@@ -174,7 +178,14 @@ fn main() -> anyhow::Result<()> {
         .fill_val(0)
         .build()?;
 
-    thread::spawn(move || opencl_thread(buffer_result, pro_que, rx_hashdata, tx_result));
+    let buffer_hashdata = Buffer::<u32>::builder()
+        .queue(pro_que.queue().clone())
+        .len(hashdata_len)
+        .build()?;
+
+    thread::spawn(move || {
+        opencl_thread(buffer_result, buffer_hashdata, pro_que, rx_hashdata, tx_result)
+    });
 
     let bench_size = std::cmp::min(
         (dimension * iteration) as u64,
@@ -185,12 +196,14 @@ fn main() -> anyhow::Result<()> {
     loop {
         debug!("Send key to OpenCL thread");
         tx_hashdata.send(hashdata)?;
-        let mut vanity_key_next =
-            VanitySecretKey::new(ARGS.cipher_suite, ARGS.user_id.clone(), &mut rng);
 
-        // Set the same initial timestamp for consistency
-        vanity_key_next.edit_timestamp(initial_timestamp, &mut rng);
-        let hashdata_next = manually_prepare_sha1(vanity_key_next.hashdata());
+        let candidate_next = VanityCandidate::new(
+            ARGS.cipher_suite,
+            ARGS.user_id.clone(),
+            initial_timestamp,
+            &mut rng,
+        );
+        let hashdata_next = manually_prepare_sha1(candidate_next.hashdata());
 
         debug!("Receive result from OpenCL thread");
         let vanity_timestamp = rx_result.recv()?;
@@ -200,7 +213,7 @@ fn main() -> anyhow::Result<()> {
         bar.inc(bench_size);
 
         if let Some(vanity_timestamp) = vanity_timestamp {
-            vanity_key.edit_timestamp(vanity_timestamp, &mut rng);
+            let vanity_key = candidate.finalize(vanity_timestamp, &mut rng);
 
             if match &pattern {
                 Some(pattern) => vanity_key.check_pattern(pattern),
@@ -253,7 +266,7 @@ fn main() -> anyhow::Result<()> {
             }
         }
 
-        vanity_key = vanity_key_next;
+        candidate = candidate_next;
         hashdata = hashdata_next;
     }
 
@@ -262,30 +275,25 @@ fn main() -> anyhow::Result<()> {
 
 fn opencl_thread(
     buffer_result: Buffer<u32>,
+    buffer_hashdata: Buffer<u32>,
     pro_que: ProQue,
     rx_hashdata: Receiver<Vec<u32>>,
     tx_result: Sender<Option<u32>>,
 ) {
     let mut vec = vec![0; buffer_result.len()];
+    let kernel = pro_que
+        .kernel_builder("vanity_sha1")
+        .arg(&buffer_hashdata)
+        .arg(&buffer_result)
+        .arg(ARGS.iteration as u64)
+        .arg(ARGS.max_time_range.unwrap_or(0))
+        .build()
+        .unwrap();
+
     debug!("OpenCL thread ready");
     while let Ok(hashdata) = rx_hashdata.recv() {
         buffer_result.cmd().fill(0, None).enq().unwrap();
-
-        let buffer_hashdata = Buffer::<u32>::builder()
-            .queue(pro_que.queue().clone())
-            .len(hashdata.len())
-            .copy_host_slice(&hashdata)
-            .build()
-            .unwrap();
-
-        let kernel = pro_que
-            .kernel_builder("vanity_sha1")
-            .arg(&buffer_hashdata)
-            .arg(&buffer_result)
-            .arg(ARGS.iteration as u64)
-            .arg(ARGS.max_time_range.unwrap_or(0))
-            .build()
-            .unwrap();
+        buffer_hashdata.write(&hashdata).enq().unwrap();
 
         unsafe {
             kernel.enq().unwrap();
