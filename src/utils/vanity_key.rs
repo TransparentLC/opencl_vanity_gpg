@@ -1,22 +1,23 @@
 use anyhow::Result;
 use byteorder::{BigEndian, ByteOrder};
-use chrono::{DateTime, Utc};
 use log::{debug, info};
 use pgp::{
-    composed::{key::SecretKeyParamsBuilder, KeyDetails, KeyType},
+    composed::{
+        ArmorOptions, Deserializable, EncryptionCaps, KeyDetails, KeyType, SecretKeyParamsBuilder,
+        SignedSecretKey, SignedSecretSubKey, SubkeyParamsBuilder,
+    },
     crypto::{
         ecc_curve::ECCCurve, hash::HashAlgorithm, public_key::PublicKeyAlgorithm,
         sym::SymmetricKeyAlgorithm,
     },
-    packet::{self, KeyFlags, UserId},
+    packet::{self, KeyFlags, SecretKey, SecretSubkey, UserId},
     ser::Serialize,
     types::{
-        CompressionAlgorithm, KeyVersion, PublicKeyTrait, PublicParams, SecretKeyTrait,
-        SecretParams, Version,
+        CompressionAlgorithm, KeyDetails as _, KeyVersion, PacketHeaderVersion, Password,
+        PublicParams, SecretParams, Timestamp,
     },
-    Deserializable, SecretKey, SecretSubkey, SignedSecretKey, SubkeyParamsBuilder,
 };
-use rand::{CryptoRng, Rng};
+use rand::CryptoRng;
 use smallvec::{smallvec, SmallVec};
 
 use crate::ARGS;
@@ -33,10 +34,10 @@ fn preferred_sym_algs() -> SmallVec<[SymmetricKeyAlgorithm; 8]> {
 
 fn preferred_hash_algs() -> SmallVec<[HashAlgorithm; 8]> {
     smallvec![
-        HashAlgorithm::SHA2_512,
-        HashAlgorithm::SHA2_384,
-        HashAlgorithm::SHA2_256,
-        HashAlgorithm::SHA2_224,
+        HashAlgorithm::Sha512,
+        HashAlgorithm::Sha384,
+        HashAlgorithm::Sha256,
+        HashAlgorithm::Sha224,
     ]
 }
 
@@ -64,9 +65,9 @@ fn build_v4_hashdata(
 }
 
 /// Get the data used to calculate the fingerprint of a private key
-fn build_secret_key_hashdata(secret_key: impl SecretKeyTrait) -> Vec<u8> {
+fn build_secret_key_hashdata(secret_key: impl pgp::types::KeyDetails) -> Vec<u8> {
     build_v4_hashdata(
-        secret_key.created_at().timestamp() as u32,
+        secret_key.created_at().as_secs(),
         secret_key.algorithm(),
         secret_key.public_params(),
     )
@@ -74,7 +75,7 @@ fn build_secret_key_hashdata(secret_key: impl SecretKeyTrait) -> Vec<u8> {
 
 fn primary_key_type(cipher_suite: CipherSuite) -> Option<KeyType> {
     match cipher_suite {
-        CipherSuite::Ed25519 => Some(KeyType::EdDSALegacy),
+        CipherSuite::Ed25519 => Some(KeyType::Ed25519Legacy),
         CipherSuite::EcdsaP256 => Some(KeyType::ECDSA(ECCCurve::P256)),
         CipherSuite::EcdsaP384 => Some(KeyType::ECDSA(ECCCurve::P384)),
         CipherSuite::EcdsaP521 => Some(KeyType::ECDSA(ECCCurve::P521)),
@@ -90,12 +91,36 @@ fn primary_key_type(cipher_suite: CipherSuite) -> Option<KeyType> {
 
 fn encryption_subkey_type(cipher_suite: CipherSuite) -> Option<KeyType> {
     match cipher_suite {
-        CipherSuite::Ed25519 | CipherSuite::Cv25519 => Some(KeyType::ECDH(ECCCurve::Curve25519)),
+        CipherSuite::Ed25519 | CipherSuite::Cv25519 => {
+            Some(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+        }
         CipherSuite::EcdsaP256 | CipherSuite::EcdhP256 => Some(KeyType::ECDH(ECCCurve::P256)),
         CipherSuite::EcdsaP384 | CipherSuite::EcdhP384 => Some(KeyType::ECDH(ECCCurve::P384)),
         CipherSuite::EcdsaP521 | CipherSuite::EcdhP521 => Some(KeyType::ECDH(ECCCurve::P521)),
         CipherSuite::RSA2048 | CipherSuite::RSA3072 | CipherSuite::RSA4096 => None,
     }
+}
+
+fn sign_key(
+    mut rng: impl CryptoRng,
+    primary_key: SecretKey,
+    details: KeyDetails,
+    secret_subkeys: Vec<(SecretSubkey, KeyFlags)>,
+) -> Result<SignedSecretKey> {
+    let password = Password::empty();
+    let pubkey = primary_key.public_key();
+    let details = details.sign(&mut rng, &primary_key, &pubkey, &password)?;
+    let mut signed_subkeys = Vec::new();
+    for (subkey, keyflags) in secret_subkeys {
+        let signature = subkey.sign(&mut rng, &primary_key, &pubkey, &password, keyflags, None)?;
+        signed_subkeys.push(SignedSecretSubKey::new(subkey, vec![signature]));
+    }
+    Ok(SignedSecretKey::new(
+        primary_key,
+        details,
+        vec![],
+        signed_subkeys,
+    ))
 }
 
 pub struct PrimaryCandidate {
@@ -112,7 +137,7 @@ impl PrimaryCandidate {
         cipher_suite: CipherSuite,
         user_id: String,
         created_at: u32,
-        mut rng: impl Rng + CryptoRng,
+        mut rng: impl CryptoRng,
     ) -> Self {
         let key_type = primary_key_type(cipher_suite)
             .expect("PrimaryCandidate only supports primary-key cipher suites");
@@ -128,21 +153,15 @@ impl PrimaryCandidate {
     }
 
     fn hashdata(&self) -> Vec<u8> {
-        build_v4_hashdata(
-            self.created_at,
-            self.key_type.to_alg(),
-            &self.public_params,
-        )
+        build_v4_hashdata(self.created_at, self.key_type.to_alg(), &self.public_params)
     }
 
-    fn finalize(self, timestamp: u32, mut rng: impl Rng + CryptoRng) -> VanitySecretKey {
-        let dt = DateTime::<Utc>::from_timestamp(timestamp as i64, 0)
-            .expect("Invalid OpenPGP v4 timestamp");
+    fn finalize(self, timestamp: u32, mut rng: impl CryptoRng) -> VanitySecretKey {
+        let dt = Timestamp::from_secs(timestamp);
 
         let primary_packet = packet::SecretKey::new(
             packet::PublicKey::new(
-                Version::default(),
-                KeyVersion::V4,
+                KeyVersion::default(),
                 self.key_type.to_alg(),
                 dt,
                 None,
@@ -164,41 +183,34 @@ impl PrimaryCandidate {
         }
 
         let details = KeyDetails::new(
-            UserId::from_str(Version::default(), &self.user_id),
+            Some(UserId::from_str(PacketHeaderVersion::default(), &self.user_id).unwrap()),
             vec![],
             vec![],
             primary_flags,
+            packet::Features::default(),
             preferred_sym_algs(),
             preferred_hash_algs(),
             preferred_comp_algs(),
             smallvec![],
-            None,
         );
 
         let mut secret_subkeys = vec![];
         if let Some(subkey_type) = encryption_subkey_type(self.cipher_suite) {
             let (sub_pub, sub_sec) = subkey_type.generate(&mut rng).unwrap();
             let sub_packet = packet::SecretSubkey::new(
-                packet::PublicSubkey::new(
-                    Version::default(),
-                    KeyVersion::V4,
-                    subkey_type.to_alg(),
-                    dt,
-                    None,
-                    sub_pub,
-                )
-                .unwrap(),
+                packet::PublicSubkey::new(KeyVersion::V4, subkey_type.to_alg(), dt, None, sub_pub)
+                    .unwrap(),
                 sub_sec,
-            );
+            )
+            .unwrap();
             let mut subkey_flags = KeyFlags::default();
             subkey_flags.set_encrypt_storage(true);
             subkey_flags.set_encrypt_comms(true);
-            secret_subkeys.push(SecretSubkey::new(sub_packet, subkey_flags));
+            secret_subkeys.push((sub_packet, subkey_flags));
         }
 
-        let secret_key = SecretKey::new(primary_packet, details, vec![], secret_subkeys)
-            .sign(&mut rng, String::new)
-            .unwrap();
+        let secret_key =
+            sign_key(&mut rng, primary_packet.unwrap(), details, secret_subkeys).unwrap();
         assert_eq!(secret_key.version(), KeyVersion::V4);
 
         VanitySecretKey {
@@ -220,7 +232,7 @@ impl VanityCandidate {
         cipher_suite: CipherSuite,
         user_id: String,
         initial_timestamp: u32,
-        mut rng: impl Rng + CryptoRng,
+        mut rng: impl CryptoRng,
     ) -> Self {
         if primary_key_type(cipher_suite).is_some() {
             Self::Primary(PrimaryCandidate::new(
@@ -243,7 +255,7 @@ impl VanityCandidate {
         }
     }
 
-    pub fn finalize(self, timestamp: u32, mut rng: impl Rng + CryptoRng) -> VanitySecretKey {
+    pub fn finalize(self, timestamp: u32, mut rng: impl CryptoRng) -> VanitySecretKey {
         match self {
             Self::Primary(c) => c.finalize(timestamp, rng),
             Self::Full(mut k) => {
@@ -260,7 +272,7 @@ pub struct VanitySecretKey {
 }
 
 impl VanitySecretKey {
-    pub fn new(cipher_suite: CipherSuite, user_id: String, mut rng: impl Rng + CryptoRng) -> Self {
+    pub fn new(cipher_suite: CipherSuite, user_id: String, mut rng: impl CryptoRng) -> Self {
         let mut secret_key_params_builder = SecretKeyParamsBuilder::default();
         secret_key_params_builder
             .preferred_symmetric_algorithms(preferred_sym_algs())
@@ -274,10 +286,10 @@ impl VanitySecretKey {
             CipherSuite::Cv25519 | CipherSuite::Ed25519 => {
                 let mut subkey_params_builder = SubkeyParamsBuilder::default();
                 subkey_params_builder
-                    .key_type(KeyType::ECDH(ECCCurve::Curve25519))
-                    .can_encrypt(true);
+                    .key_type(KeyType::ECDH(ECCCurve::Curve25519Legacy))
+                    .can_encrypt(EncryptionCaps::All);
                 secret_key_params_builder
-                    .key_type(KeyType::EdDSALegacy)
+                    .key_type(KeyType::Ed25519Legacy)
                     .subkey(subkey_params_builder.build().unwrap());
             }
             CipherSuite::EcdhP256
@@ -295,7 +307,7 @@ impl VanitySecretKey {
                 let mut subkey_params_builder = SubkeyParamsBuilder::default();
                 subkey_params_builder
                     .key_type(KeyType::ECDH(curve.clone()))
-                    .can_encrypt(true);
+                    .can_encrypt(EncryptionCaps::All);
                 secret_key_params_builder
                     .key_type(KeyType::ECDSA(curve.clone()))
                     .subkey(subkey_params_builder.build().unwrap());
@@ -309,16 +321,12 @@ impl VanitySecretKey {
                 };
                 secret_key_params_builder
                     .key_type(KeyType::Rsa(bits))
-                    .can_encrypt(true);
+                    .can_encrypt(EncryptionCaps::All);
             }
         }
 
         let secret_key_params = secret_key_params_builder.build().unwrap();
-        let secret_key = secret_key_params
-            .generate(&mut rng)
-            .unwrap()
-            .sign(&mut rng, String::new)
-            .unwrap();
+        let secret_key = secret_key_params.generate(&mut rng).unwrap();
         assert_eq!(secret_key.version(), KeyVersion::V4);
 
         Self {
@@ -327,7 +335,7 @@ impl VanitySecretKey {
         }
     }
 
-    pub fn edit_timestamp(&mut self, timestamp: u32, mut rng: impl Rng + CryptoRng) {
+    pub fn edit_timestamp(&mut self, timestamp: u32, mut rng: impl CryptoRng) {
         // RFC 9580 - OpenPGP
         // 4. Packet Syntax
         // https://datatracker.ietf.org/doc/html/rfc9580#name-packet-syntax
@@ -397,21 +405,16 @@ impl VanitySecretKey {
         let mut subkey_flags = KeyFlags::default();
         subkey_flags.set_encrypt_storage(true);
         subkey_flags.set_encrypt_comms(true);
-        self.secret_key = SecretKey::new(
+        self.secret_key = sign_key(
+            &mut rng,
             edited_key.primary_key,
             edited_key.details.as_unsigned(),
             edited_key
-                .public_subkeys
-                .iter()
-                .map(|e| e.as_unsigned())
-                .collect(),
-            edited_key
                 .secret_subkeys
-                .iter()
-                .map(|e| SecretSubkey::new(e.key.clone(), subkey_flags))
+                .into_iter()
+                .map(|e| (e.key, subkey_flags.clone()))
                 .collect(),
         )
-        .sign(&mut rng, String::new)
         .unwrap();
     }
 
@@ -423,20 +426,18 @@ impl VanitySecretKey {
             | CipherSuite::EcdsaP521
             | CipherSuite::RSA2048
             | CipherSuite::RSA3072
-            | CipherSuite::RSA4096 => build_secret_key_hashdata(&self.secret_key),
+            | CipherSuite::RSA4096 => build_secret_key_hashdata(&self.secret_key.primary_key),
             CipherSuite::Cv25519
             | CipherSuite::EcdhP256
             | CipherSuite::EcdhP384
             | CipherSuite::EcdhP521 => {
-                build_secret_key_hashdata(&self.secret_key.secret_subkeys[0])
+                build_secret_key_hashdata(&self.secret_key.secret_subkeys[0].key)
             }
         }
     }
 
     pub fn to_armored_string(&self) -> Result<String> {
-        Ok(self
-            .secret_key
-            .to_armored_string(pgp::ArmorOptions::default())?)
+        Ok(self.secret_key.to_armored_string(ArmorOptions::default())?)
     }
 
     pub fn check_pattern(&self, pattern: &HashPattern) -> bool {
@@ -464,10 +465,11 @@ impl VanitySecretKey {
         }
         info!(
             "Created at: {} ({})",
-            self.secret_key
-                .created_at()
-                .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
-            self.secret_key.created_at().timestamp(),
+            chrono::DateTime::<chrono::Utc>::from(std::time::SystemTime::from(
+                self.secret_key.primary_key.created_at()
+            ))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
+            self.secret_key.created_at().as_secs(),
         );
         info!(
             "Fingerprint #0: {}",
@@ -486,11 +488,11 @@ impl VanitySecretKey {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rand::thread_rng;
+    use rand::rng;
 
     #[test]
     fn primary_candidate_hashdata_matches_finalized_key() {
-        let mut rng = thread_rng();
+        let mut rng = rng();
         let initial_ts = 1_790_000_000u32;
         let hit_ts = 1_785_123_456u32;
         let candidate = VanityCandidate::new(
@@ -504,10 +506,10 @@ mod tests {
 
         let finalized = candidate.finalize(hit_ts, &mut rng);
         assert_eq!(
-            build_secret_key_hashdata(&finalized.secret_key),
+            build_secret_key_hashdata(&*finalized.secret_key),
             expected_hashdata
         );
-        assert_eq!(finalized.secret_key.created_at().timestamp(), hit_ts as i64);
+        assert_eq!(finalized.secret_key.created_at().as_secs(), hit_ts);
         assert_eq!(finalized.secret_key.secret_subkeys.len(), 1);
         assert!(finalized.to_armored_string().is_ok());
     }

@@ -1,13 +1,12 @@
 use anyhow::bail;
 use log::*;
 use ocl::{Buffer, Device, Platform, ProQue};
-use pgp::types::PublicKeyTrait;
-use rand::thread_rng;
+use pgp::types::KeyDetails;
 use std::{
     fs,
     path::Path,
     str::FromStr,
-    sync::{LazyLock, mpsc::*},
+    sync::{mpsc::*, LazyLock},
     thread,
     time::Instant,
 };
@@ -106,7 +105,7 @@ fn main() -> anyhow::Result<()> {
     };
     debug!("Filter: {filter}");
 
-    let mut rng = thread_rng();
+    let mut rng = rand::rng();
 
     match ARGS.cipher_suite {
         CipherSuite::RSA2048 | CipherSuite::RSA3072 | CipherSuite::RSA4096 => {
@@ -184,7 +183,13 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     thread::spawn(move || {
-        opencl_thread(buffer_result, buffer_hashdata, pro_que, rx_hashdata, tx_result)
+        opencl_thread(
+            buffer_result,
+            buffer_hashdata,
+            pro_que,
+            rx_hashdata,
+            tx_result,
+        )
     });
 
     let bench_size = std::cmp::min(
@@ -241,7 +246,9 @@ fn main() -> anyhow::Result<()> {
                     fs::write(
                         Path::new(output_dir).join(format!(
                             "{}-sec.asc",
-                            hex::encode_upper(vanity_key.secret_key.fingerprint().as_bytes())
+                            hex::encode_upper(
+                                vanity_key.secret_key.primary_key.fingerprint().as_bytes()
+                            )
                         )),
                         vanity_key.to_armored_string()?,
                     )?;
