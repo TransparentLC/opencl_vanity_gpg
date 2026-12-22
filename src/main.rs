@@ -1,7 +1,7 @@
 use anyhow::bail;
 use log::*;
 use ocl::{Buffer, Device, Platform, ProQue};
-use pgp::types::KeyDetails;
+use pgp::types::{KeyDetails, KeyVersion};
 use std::{
     fs,
     path::Path,
@@ -145,7 +145,7 @@ fn main() -> anyhow::Result<()> {
         &mut rng,
     );
 
-    let mut hashdata = manually_prepare_sha1(candidate.hashdata());
+    let mut hashdata = pad_hashdata(candidate.hashdata());
     let hashdata_len = hashdata.len();
 
     let (tx_hashdata, rx_hashdata) = channel::<Vec<u32>>();
@@ -154,21 +154,25 @@ fn main() -> anyhow::Result<()> {
     let mut hashed = 0;
     let mut start = Instant::now();
 
+    let mut shader = [
+        format!("#define FILTER(h) ({filter})"),
+        format!("#define CHUNK ({})", hashdata_len / 16),
+        format!(
+            "#define FUTURE_MODE ({})",
+            if ARGS.future_timestamp { 1 } else { 0 }
+        ),
+    ]
+    .join("\n");
+    shader.push('\n');
+    let shader_static = match ARGS.cipher_suite.key_version() {
+        KeyVersion::V4 => std::include_str!("shader/sha1.cl"),
+        KeyVersion::V6 => std::include_str!("shader/sha256.cl"),
+        _ => panic!("unsupported key version, no shader"),
+    };
+    shader.push_str(shader_static);
+
     let pro_que = ProQue::builder()
-        .src(
-            std::include_str!("shader.cl").replace(
-                "#define __INJECTS__",
-                &[
-                    format!("#define FILTER(h) ({filter})"),
-                    format!("#define CHUNK ({})", hashdata_len / 16),
-                    format!(
-                        "#define FUTURE_MODE ({})",
-                        if ARGS.future_timestamp { 1 } else { 0 }
-                    ),
-                ]
-                .join("\n"),
-            ),
-        )
+        .src(shader)
         .device(device)
         .dims(dimension)
         .build()?;
@@ -210,7 +214,7 @@ fn main() -> anyhow::Result<()> {
             initial_timestamp,
             &mut rng,
         );
-        let hashdata_next = manually_prepare_sha1(candidate_next.hashdata());
+        let hashdata_next = pad_hashdata(candidate_next.hashdata());
 
         debug!("Receive result from OpenCL thread");
         let vanity_timestamp = rx_result.recv()?;
