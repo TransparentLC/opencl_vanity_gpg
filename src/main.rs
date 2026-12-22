@@ -1,13 +1,11 @@
 use anyhow::bail;
 use log::*;
 use ocl::{Buffer, Device, Platform, ProQue};
-use pgp::types::PublicKeyTrait;
-use rand::thread_rng;
+use pgp::types::{KeyDetails, KeyVersion};
 use std::{
     fs,
     path::Path,
-    str::FromStr,
-    sync::{LazyLock, mpsc::*},
+    sync::{mpsc::*, LazyLock},
     thread,
     time::Instant,
 };
@@ -38,7 +36,7 @@ fn main() -> anyhow::Result<()> {
 
     info!("Using device: {}", device.name()?);
 
-    let dimension = match ARGS.thread {
+    let dimension = match ARGS.gpu_thread {
         Some(v) => v,
         None => match device.info(ocl::core::DeviceInfo::MaxWorkItemSizes)? {
             ocl::core::DeviceInfoResult::MaxWorkItemSizes(wgs) => {
@@ -93,7 +91,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     let pattern = match &ARGS.pattern {
-        Some(pattern) => Some(HashPattern::from_str(pattern)?),
+        Some(pattern) => Some(HashPattern::new(
+            pattern,
+            ARGS.cipher_suite.fingerprint_len(),
+        )?),
         None => None,
     };
 
@@ -106,7 +107,7 @@ fn main() -> anyhow::Result<()> {
     };
     debug!("Filter: {filter}");
 
-    let mut rng = thread_rng();
+    let mut rng = rand::rng();
 
     match ARGS.cipher_suite {
         CipherSuite::RSA2048 | CipherSuite::RSA3072 | CipherSuite::RSA4096 => {
@@ -144,7 +145,7 @@ fn main() -> anyhow::Result<()> {
         &mut rng,
     );
 
-    let mut hashdata = manually_prepare_sha1(candidate.hashdata());
+    let mut hashdata = pad_hashdata(candidate.hashdata());
     let hashdata_len = hashdata.len();
 
     let (tx_hashdata, rx_hashdata) = channel::<Vec<u32>>();
@@ -153,21 +154,25 @@ fn main() -> anyhow::Result<()> {
     let mut hashed = 0;
     let mut start = Instant::now();
 
+    let mut shader = [
+        format!("#define FILTER(h) ({filter})"),
+        format!("#define CHUNK ({})", hashdata_len / 16),
+        format!(
+            "#define FUTURE_MODE ({})",
+            if ARGS.future_timestamp { 1 } else { 0 }
+        ),
+    ]
+    .join("\n");
+    shader.push('\n');
+    let shader_static = match ARGS.cipher_suite.key_version() {
+        KeyVersion::V4 => std::include_str!("shader/sha1.cl"),
+        KeyVersion::V6 => std::include_str!("shader/sha256.cl"),
+        _ => panic!("unsupported key version, no shader"),
+    };
+    shader.push_str(shader_static);
+
     let pro_que = ProQue::builder()
-        .src(
-            std::include_str!("shader.cl").replace(
-                "#define __INJECTS__",
-                &[
-                    format!("#define FILTER(h) ({filter})"),
-                    format!("#define CHUNK ({})", hashdata_len / 16),
-                    format!(
-                        "#define FUTURE_MODE ({})",
-                        if ARGS.future_timestamp { 1 } else { 0 }
-                    ),
-                ]
-                .join("\n"),
-            ),
-        )
+        .src(shader)
         .device(device)
         .dims(dimension)
         .build()?;
@@ -184,7 +189,13 @@ fn main() -> anyhow::Result<()> {
         .build()?;
 
     thread::spawn(move || {
-        opencl_thread(buffer_result, buffer_hashdata, pro_que, rx_hashdata, tx_result)
+        opencl_thread(
+            buffer_result,
+            buffer_hashdata,
+            pro_que,
+            rx_hashdata,
+            tx_result,
+        )
     });
 
     let bench_size = std::cmp::min(
@@ -193,17 +204,23 @@ fn main() -> anyhow::Result<()> {
     );
     let bar = bars.add(init_progress_bar(estimate));
 
+    // Setup keygen threads
+    let keygen_threads = ARGS.cpu_thread.unwrap_or(1).max(1);
+    let (tx_cand, rx_cand) = sync_channel::<(VanityCandidate, Vec<u32>)>(keygen_threads);
+    let mut generators = Vec::new();
+    for _ in 0..keygen_threads {
+        let tx_cand = tx_cand.clone();
+        let user_id = ARGS.user_id.clone();
+        generators.push(thread::spawn(move || {
+            keygen_thread(tx_cand, ARGS.cipher_suite, user_id, initial_timestamp);
+        }));
+    }
+    drop(tx_cand);
+
     loop {
+        let (candidate_next, hashdata_next) = rx_cand.recv()?;
         debug!("Send key to OpenCL thread");
         tx_hashdata.send(hashdata)?;
-
-        let candidate_next = VanityCandidate::new(
-            ARGS.cipher_suite,
-            ARGS.user_id.clone(),
-            initial_timestamp,
-            &mut rng,
-        );
-        let hashdata_next = manually_prepare_sha1(candidate_next.hashdata());
 
         debug!("Receive result from OpenCL thread");
         let vanity_timestamp = rx_result.recv()?;
@@ -241,7 +258,9 @@ fn main() -> anyhow::Result<()> {
                     fs::write(
                         Path::new(output_dir).join(format!(
                             "{}-sec.asc",
-                            hex::encode_upper(vanity_key.secret_key.fingerprint().as_bytes())
+                            hex::encode_upper(
+                                vanity_key.secret_key.primary_key.fingerprint().as_bytes()
+                            )
                         )),
                         vanity_key.to_armored_string()?,
                     )?;
@@ -281,8 +300,13 @@ fn opencl_thread(
     tx_result: Sender<Option<u32>>,
 ) {
     let mut vec = vec![0; buffer_result.len()];
+    let kernel_name = match ARGS.cipher_suite.key_version() {
+        KeyVersion::V4 => "vanity_sha1",
+        KeyVersion::V6 => "vanity_sha256",
+        _ => panic!("unsupported key version when creating kernel"),
+    };
     let kernel = pro_que
-        .kernel_builder("vanity_sha1")
+        .kernel_builder(kernel_name)
         .arg(&buffer_hashdata)
         .arg(&buffer_result)
         .arg(ARGS.iteration as u64)
@@ -309,4 +333,22 @@ fn opencl_thread(
             .unwrap();
     }
     debug!("OpenCL thread quit");
+}
+
+fn keygen_thread(
+    tx_candidate: SyncSender<(VanityCandidate, Vec<u32>)>,
+    cipher_suite: CipherSuite,
+    user_id: String,
+    initial_timestamp: u32,
+) {
+    let mut rng = rand::rng();
+    loop {
+        let candidate =
+            VanityCandidate::new(cipher_suite, user_id.clone(), initial_timestamp, &mut rng);
+        let hashdata = pad_hashdata(candidate.hashdata());
+        if tx_candidate.send((candidate, hashdata)).is_err() {
+            break;
+        }
+    }
+    debug!("keygen thread exited");
 }

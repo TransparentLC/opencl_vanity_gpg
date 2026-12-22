@@ -1,10 +1,3 @@
-#define __INJECTS__
-#ifdef __INJECTS__
-#define CHUNK (0)
-#define FILTER(h) (false)
-#define FUTURE_MODE (0)
-#endif
-
 #define F0(b, c, d) bitselect((d), (c), (b))
 #define F1(b, c, d) ((b) ^ (c) ^ (d))
 #define F2(b, c, d) (((b) & (c)) | (((b) | (c)) & (d)))
