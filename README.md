@@ -9,7 +9,7 @@
 
 ![](https://github.com/user-attachments/assets/e6364d93-fffe-4fcd-9857-b70155e6f476)
 
-简单来说，密钥指纹是密钥生效时间和公钥内容的 SHA-1，通过不断生成密钥和修改时间（成本更低）的暴力遍历方式找到“靓号”。
+简单来说，密钥指纹是密钥生效时间和公钥内容的 SHA-1/SHA-256，通过不断生成密钥和修改时间（成本更低）的暴力遍历方式找到“靓号”。
 
 > [!TIP]
 >
@@ -34,13 +34,18 @@ Usage: opencl_vanity_gpg [OPTIONS]
 Options:
   -c, --cipher-suite <CIPHER_SUITE>
           Cipher suite of the vanity key
-          ed25519, ecdsa-****, rsa**** => Primary key
-          cv25519,  ecdh-****          => Subkey
-          Use gpg CLI for further editing of the key. [default: ed25519] [possible values: ed25519, cv25519, rsa2048, rsa3072, rsa4096, ecdh-p256, ecdh-p384, ecdh-p521, ecdsa-p256, ecdsa-p384, ecdsa-p521]
+          ed25519, ecdsa-****, rsa**** => V4 Primary key
+          cv25519,  ecdh-****          => V4 Subkey
+          mldsa65-ed25519, slhdsa-shake-128s
+          slhdsa-shake-128f            => V6 Primary key
+          mlkem768-x25519              => V6 Subkey
+          ed25519-v6                   => V6 non-PQC Primary key
+          cv25519-v6                   => V6 non-PQC Subkey
+          Use sq (Sequoia-PGP) CLI for further editing of the key. [default: ed25519] [possible values: ed25519, cv25519, rsa2048, rsa3072, rsa4096, ecdh-p256, ecdh-p384, ecdh-p521, ecdsa-p256, ecdsa-p384, ecdsa-p521, ed25519-v6, cv25519-v6, mldsa65-ed25519, slhdsa-shake-128s, slhdsa-shake-128f, mlkem768-x25519]
   -u, --user-id <USER_ID>
           OpenPGP compatible user ID [default: "Dummy <dummy@example.com>"]
   -p, --pattern <PATTERN>
-          A pattern less than 40 chars for matching fingerprints
+          A pattern less than 40 chars (V4) or 64 chars (V6) for matching fingerprints
           > Format:
           * 0-9A-F are fixed, G-Z are wildcards
           * Other chars will be ignored
@@ -58,8 +63,10 @@ Options:
           The dir where the vanity keys are saved
   -d, --device <DEVICE>
           Device ID to use
-  -t, --thread <THREAD>
+  -g, --gpu-thread <GPU_THREAD>
           Adjust it to maximum your device's usage
+  -j, --cpu-thread <CPU_THREAD>
+          Increase this for keygen-bounded ciphers. Defaults to 1 Likely useful for: slhdsa-shake-128s, slhdsa-shake-128f
   -i, --iteration <ITERATION>
           Adjust it to maximum your device's usage [default: 512]
       --timeout <TIMEOUT>
