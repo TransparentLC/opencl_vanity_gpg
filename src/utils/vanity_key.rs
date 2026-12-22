@@ -110,6 +110,7 @@ fn build_secret_key_hashdata(secret_key: impl pgp::types::KeyDetails) -> Vec<u8>
 
 fn primary_key_type(cipher_suite: CipherSuite) -> Option<KeyType> {
     match cipher_suite {
+        // V4
         CipherSuite::Ed25519 => Some(KeyType::Ed25519Legacy),
         CipherSuite::EcdsaP256 => Some(KeyType::ECDSA(ECCCurve::P256)),
         CipherSuite::EcdsaP384 => Some(KeyType::ECDSA(ECCCurve::P384)),
@@ -121,11 +122,18 @@ fn primary_key_type(cipher_suite: CipherSuite) -> Option<KeyType> {
         | CipherSuite::EcdhP256
         | CipherSuite::EcdhP384
         | CipherSuite::EcdhP521 => None,
+        // V6
+        CipherSuite::Ed25519V6 => Some(KeyType::Ed25519),
+        CipherSuite::MlDsa65Ed25519 => Some(KeyType::MlDsa65Ed25519),
+        CipherSuite::SlhDsaShake128s => Some(KeyType::SlhDsaShake128s),
+        CipherSuite::SlhDsaShake128f => Some(KeyType::SlhDsaShake128f),
+        CipherSuite::Cv25519V6 | CipherSuite::MlKem768X25519 => None,
     }
 }
 
 fn encryption_subkey_type(cipher_suite: CipherSuite) -> Option<KeyType> {
     match cipher_suite {
+        // V4
         CipherSuite::Ed25519 | CipherSuite::Cv25519 => {
             Some(KeyType::ECDH(ECCCurve::Curve25519Legacy))
         }
@@ -133,6 +141,12 @@ fn encryption_subkey_type(cipher_suite: CipherSuite) -> Option<KeyType> {
         CipherSuite::EcdsaP384 | CipherSuite::EcdhP384 => Some(KeyType::ECDH(ECCCurve::P384)),
         CipherSuite::EcdsaP521 | CipherSuite::EcdhP521 => Some(KeyType::ECDH(ECCCurve::P521)),
         CipherSuite::RSA2048 | CipherSuite::RSA3072 | CipherSuite::RSA4096 => None,
+        // V6
+        CipherSuite::Ed25519V6 => Some(KeyType::X25519),
+        CipherSuite::SlhDsaShake128s
+        | CipherSuite::SlhDsaShake128f
+        | CipherSuite::MlDsa65Ed25519 => Some(KeyType::MlKem768X25519),
+        CipherSuite::Cv25519V6 | CipherSuite::MlKem768X25519 => None,
     }
 }
 
@@ -324,6 +338,7 @@ impl VanitySecretKey {
             .primary_user_id(user_id);
 
         match cipher_suite {
+            // V4
             CipherSuite::Cv25519 | CipherSuite::Ed25519 => {
                 let mut subkey_params_builder = SubkeyParamsBuilder::default();
                 subkey_params_builder
@@ -364,11 +379,40 @@ impl VanitySecretKey {
                     .key_type(KeyType::Rsa(bits))
                     .can_encrypt(EncryptionCaps::All);
             }
+            // V6
+            CipherSuite::Cv25519V6 => {
+                let mut subkey_params_builder = SubkeyParamsBuilder::default();
+                subkey_params_builder
+                    .version(KeyVersion::V6)
+                    .key_type(KeyType::X25519)
+                    .can_encrypt(EncryptionCaps::All);
+                secret_key_params_builder
+                    .version(KeyVersion::V6)
+                    .key_type(KeyType::Ed25519)
+                    .subkey(subkey_params_builder.build().unwrap());
+            }
+            CipherSuite::MlKem768X25519 => {
+                let mut subkey_params_builder = SubkeyParamsBuilder::default();
+                subkey_params_builder
+                    .version(KeyVersion::V6)
+                    .key_type(KeyType::MlKem768X25519)
+                    .can_encrypt(EncryptionCaps::All);
+                secret_key_params_builder
+                    .version(KeyVersion::V6)
+                    .key_type(KeyType::Ed25519)
+                    .subkey(subkey_params_builder.build().unwrap());
+            }
+            CipherSuite::Ed25519V6
+            | CipherSuite::MlDsa65Ed25519
+            | CipherSuite::SlhDsaShake128s
+            | CipherSuite::SlhDsaShake128f => {
+                unreachable!()
+            }
         }
 
         let secret_key_params = secret_key_params_builder.build().unwrap();
         let secret_key = secret_key_params.generate(&mut rng).unwrap();
-        assert_eq!(secret_key.version(), KeyVersion::V4);
+        assert_eq!(secret_key.version(), cipher_suite.key_version());
 
         Self {
             cipher_suite,
@@ -467,11 +511,19 @@ impl VanitySecretKey {
             | CipherSuite::EcdsaP521
             | CipherSuite::RSA2048
             | CipherSuite::RSA3072
-            | CipherSuite::RSA4096 => build_secret_key_hashdata(&self.secret_key.primary_key),
+            | CipherSuite::RSA4096
+            | CipherSuite::Ed25519V6
+            | CipherSuite::MlDsa65Ed25519
+            | CipherSuite::SlhDsaShake128s
+            | CipherSuite::SlhDsaShake128f => {
+                build_secret_key_hashdata(&self.secret_key.primary_key)
+            }
             CipherSuite::Cv25519
             | CipherSuite::EcdhP256
             | CipherSuite::EcdhP384
-            | CipherSuite::EcdhP521 => {
+            | CipherSuite::EcdhP521
+            | CipherSuite::Cv25519V6
+            | CipherSuite::MlKem768X25519 => {
                 build_secret_key_hashdata(&self.secret_key.secret_subkeys[0].key)
             }
         }

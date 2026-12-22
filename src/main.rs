@@ -294,8 +294,13 @@ fn opencl_thread(
     tx_result: Sender<Option<u32>>,
 ) {
     let mut vec = vec![0; buffer_result.len()];
+    let kernel_name = match ARGS.cipher_suite.key_version() {
+        KeyVersion::V4 => "vanity_sha1",
+        KeyVersion::V6 => "vanity_sha256",
+        _ => panic!("unsupported key version when creating kernel"),
+    };
     let kernel = pro_que
-        .kernel_builder("vanity_sha1")
+        .kernel_builder(kernel_name)
         .arg(&buffer_hashdata)
         .arg(&buffer_result)
         .arg(ARGS.iteration as u64)
