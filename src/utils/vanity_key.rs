@@ -50,6 +50,19 @@ fn preferred_comp_algs() -> SmallVec<[CompressionAlgorithm; 8]> {
     ]
 }
 
+fn build_key_hashdata(
+    created_at: u32,
+    algorithm: PublicKeyAlgorithm,
+    public_params: &PublicParams,
+    version: KeyVersion,
+) -> Vec<u8> {
+    match version {
+        KeyVersion::V4 => build_v4_hashdata(created_at, algorithm, public_params),
+        KeyVersion::V6 => build_v6_hashdata(created_at, algorithm, public_params),
+        _ => panic!("unsupported key version: {version:?}"),
+    }
+}
+
 fn build_v4_hashdata(
     created_at: u32,
     algorithm: PublicKeyAlgorithm,
@@ -64,12 +77,34 @@ fn build_v4_hashdata(
     hashdata
 }
 
+fn build_v6_hashdata(
+    created_at: u32,
+    algorithm: PublicKeyAlgorithm,
+    public_params: &PublicParams,
+) -> Vec<u8> {
+    // Based on RFC9580, 5.5.4.3
+    let mut pp = Vec::new();
+    public_params.to_writer(&mut pp).unwrap();
+
+    let mut res = Vec::with_capacity(15 + pp.len());
+    res.push(0x9B); // a.1, packet tag
+    res.extend_from_slice(&((10 + pp.len()) as u32).to_be_bytes()); // a.2, count
+    res.push(0x06); // b, version
+    res.extend_from_slice(&created_at.to_be_bytes()); // c, creation time
+    res.push(algorithm.into()); // d, algorithm
+    res.extend_from_slice(&(pp.len() as u32).to_be_bytes()); // e, 4 byte key length
+    res.extend_from_slice(&pp); // f, key itself
+
+    res
+}
+
 /// Get the data used to calculate the fingerprint of a private key
 fn build_secret_key_hashdata(secret_key: impl pgp::types::KeyDetails) -> Vec<u8> {
-    build_v4_hashdata(
+    build_key_hashdata(
         secret_key.created_at().as_secs(),
         secret_key.algorithm(),
         secret_key.public_params(),
+        secret_key.version(),
     )
 }
 
@@ -153,15 +188,21 @@ impl PrimaryCandidate {
     }
 
     fn hashdata(&self) -> Vec<u8> {
-        build_v4_hashdata(self.created_at, self.key_type.to_alg(), &self.public_params)
+        build_key_hashdata(
+            self.created_at,
+            self.key_type.to_alg(),
+            &self.public_params,
+            self.cipher_suite.key_version(),
+        )
     }
 
     fn finalize(self, timestamp: u32, mut rng: impl CryptoRng) -> VanitySecretKey {
+        let version = self.cipher_suite.key_version();
         let dt = Timestamp::from_secs(timestamp);
 
         let primary_packet = packet::SecretKey::new(
             packet::PublicKey::new(
-                KeyVersion::default(),
+                self.cipher_suite.key_version(),
                 self.key_type.to_alg(),
                 dt,
                 None,
@@ -198,7 +239,7 @@ impl PrimaryCandidate {
         if let Some(subkey_type) = encryption_subkey_type(self.cipher_suite) {
             let (sub_pub, sub_sec) = subkey_type.generate(&mut rng).unwrap();
             let sub_packet = packet::SecretSubkey::new(
-                packet::PublicSubkey::new(KeyVersion::V4, subkey_type.to_alg(), dt, None, sub_pub)
+                packet::PublicSubkey::new(version, subkey_type.to_alg(), dt, None, sub_pub)
                     .unwrap(),
                 sub_sec,
             )
@@ -211,7 +252,7 @@ impl PrimaryCandidate {
 
         let secret_key =
             sign_key(&mut rng, primary_packet.unwrap(), details, secret_subkeys).unwrap();
-        assert_eq!(secret_key.version(), KeyVersion::V4);
+        assert_eq!(secret_key.version(), version);
 
         VanitySecretKey {
             cipher_suite: self.cipher_suite,
@@ -489,6 +530,7 @@ impl VanitySecretKey {
 mod tests {
     use super::*;
     use rand::rng;
+    use sha2::Digest;
 
     #[test]
     fn primary_candidate_hashdata_matches_finalized_key() {
@@ -512,5 +554,64 @@ mod tests {
         assert_eq!(finalized.secret_key.created_at().as_secs(), hit_ts);
         assert_eq!(finalized.secret_key.secret_subkeys.len(), 1);
         assert!(finalized.to_armored_string().is_ok());
+    }
+
+    #[test]
+    fn v4_hashdata_generate() {
+        let mut rng = rng();
+        for keytype in [
+            KeyType::Ed25519Legacy,
+            KeyType::ECDH(ECCCurve::Curve25519Legacy),
+            KeyType::ECDSA(ECCCurve::P256),
+            KeyType::Rsa(2048),
+        ] {
+            let (pp, _sec) = keytype.generate(&mut rng).unwrap();
+            let algorithm = keytype.to_alg();
+            let ts = 1_790_000_000u32;
+            // Our version
+            let hashdata = build_v4_hashdata(ts, algorithm, &pp);
+            // rPGP version
+            let pk = packet::PublicKey::new(
+                KeyVersion::V4,
+                algorithm,
+                Timestamp::from_secs(ts),
+                None,
+                pp,
+            )
+            .unwrap();
+            assert_eq!(
+                &sha1::Sha1::digest(&hashdata)[..],
+                pk.fingerprint().as_bytes()
+            );
+        }
+    }
+
+    #[test]
+    fn v6_hashdata_generate() {
+        let mut rng = rng();
+        for keytype in [
+            KeyType::Ed25519,
+            KeyType::X25519,
+            KeyType::ECDSA(ECCCurve::P256),
+        ] {
+            let (pp, _sec) = keytype.generate(&mut rng).unwrap();
+            let algorithm = keytype.to_alg();
+            let ts = 1_790_000_000u32;
+            // Our version
+            let hashdata = build_v6_hashdata(ts, algorithm, &pp);
+            // rPGP version
+            let pk = packet::PublicKey::new(
+                KeyVersion::V6,
+                algorithm,
+                Timestamp::from_secs(ts),
+                None,
+                pp,
+            )
+            .unwrap();
+            assert_eq!(
+                &sha2::Sha256::digest(&hashdata)[..],
+                pk.fingerprint().as_bytes()
+            );
+        }
     }
 }

@@ -1,4 +1,5 @@
 use clap::{Parser, ValueEnum};
+use pgp::types::KeyVersion;
 use std::sync::LazyLock;
 
 pub static ARGS: LazyLock<Args> = LazyLock::new(if cfg!(debug_assertions) {
@@ -135,4 +136,35 @@ pub enum CipherSuite {
     EcdsaP256,
     EcdsaP384,
     EcdsaP521,
+}
+
+impl CipherSuite {
+    /// Key version whose packet framing the suite's fingerprints use.
+    /// Exhaustive on purpose: a new suite must state its version here.
+    pub fn key_version(&self) -> KeyVersion {
+        match self {
+            CipherSuite::Ed25519
+            | CipherSuite::Cv25519
+            | CipherSuite::RSA2048
+            | CipherSuite::RSA3072
+            | CipherSuite::RSA4096
+            | CipherSuite::EcdhP256
+            | CipherSuite::EcdhP384
+            | CipherSuite::EcdhP521
+            | CipherSuite::EcdsaP256
+            | CipherSuite::EcdsaP384
+            | CipherSuite::EcdsaP521 => KeyVersion::V4,
+        }
+    }
+
+    /// Fingerprint width in bytes; fixed by the hash the key version uses
+    /// (RFC 9580 Table 12).
+    pub fn fingerprint_len(&self) -> usize {
+        match self.key_version() {
+            KeyVersion::V4 => 20,
+            version => {
+                panic!("unsupported key version ({version:?}) when deriving fingerprint len")
+            }
+        }
+    }
 }

@@ -5,7 +5,6 @@ use pgp::types::KeyDetails;
 use std::{
     fs,
     path::Path,
-    str::FromStr,
     sync::{mpsc::*, LazyLock},
     thread,
     time::Instant,
@@ -92,7 +91,10 @@ fn main() -> anyhow::Result<()> {
     }
 
     let pattern = match &ARGS.pattern {
-        Some(pattern) => Some(HashPattern::from_str(pattern)?),
+        Some(pattern) => Some(HashPattern::new(
+            pattern,
+            ARGS.cipher_suite.fingerprint_len(),
+        )?),
         None => None,
     };
 
