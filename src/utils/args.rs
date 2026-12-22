@@ -56,7 +56,12 @@ pub struct Args {
 
     /// Adjust it to maximum your device's usage
     #[arg(short, long)]
-    pub thread: Option<usize>,
+    pub gpu_thread: Option<usize>,
+
+    /// Increase this for keygen-bounded ciphers. Defaults to 1
+    /// Likely useful for: slhdsa-shake-128s, slhdsa-shake-128f
+    #[arg(short = 'j', long)]
+    pub cpu_thread: Option<usize>,
 
     /// Adjust it to maximum your device's usage
     #[arg(short, long, default_value_t = 1 << 9)]
@@ -111,7 +116,8 @@ impl Default for Args {
             filter: None,
             output: None,
             device: None,
-            thread: None,
+            gpu_thread: None,
+            cpu_thread: None,
             iteration: 512,
             timeout: None,
             oneshot: true,

@@ -36,7 +36,7 @@ fn main() -> anyhow::Result<()> {
 
     info!("Using device: {}", device.name()?);
 
-    let dimension = match ARGS.thread {
+    let dimension = match ARGS.gpu_thread {
         Some(v) => v,
         None => match device.info(ocl::core::DeviceInfo::MaxWorkItemSizes)? {
             ocl::core::DeviceInfoResult::MaxWorkItemSizes(wgs) => {
@@ -204,17 +204,23 @@ fn main() -> anyhow::Result<()> {
     );
     let bar = bars.add(init_progress_bar(estimate));
 
+    // Setup keygen threads
+    let keygen_threads = ARGS.cpu_thread.unwrap_or(1).max(1);
+    let (tx_cand, rx_cand) = sync_channel::<(VanityCandidate, Vec<u32>)>(keygen_threads);
+    let mut generators = Vec::new();
+    for _ in 0..keygen_threads {
+        let tx_cand = tx_cand.clone();
+        let user_id = ARGS.user_id.clone();
+        generators.push(thread::spawn(move || {
+            keygen_thread(tx_cand, ARGS.cipher_suite, user_id, initial_timestamp);
+        }));
+    }
+    drop(tx_cand);
+
     loop {
+        let (candidate_next, hashdata_next) = rx_cand.recv()?;
         debug!("Send key to OpenCL thread");
         tx_hashdata.send(hashdata)?;
-
-        let candidate_next = VanityCandidate::new(
-            ARGS.cipher_suite,
-            ARGS.user_id.clone(),
-            initial_timestamp,
-            &mut rng,
-        );
-        let hashdata_next = pad_hashdata(candidate_next.hashdata());
 
         debug!("Receive result from OpenCL thread");
         let vanity_timestamp = rx_result.recv()?;
@@ -327,4 +333,22 @@ fn opencl_thread(
             .unwrap();
     }
     debug!("OpenCL thread quit");
+}
+
+fn keygen_thread(
+    tx_candidate: SyncSender<(VanityCandidate, Vec<u32>)>,
+    cipher_suite: CipherSuite,
+    user_id: String,
+    initial_timestamp: u32,
+) {
+    let mut rng = rand::rng();
+    loop {
+        let candidate =
+            VanityCandidate::new(cipher_suite, user_id.clone(), initial_timestamp, &mut rng);
+        let hashdata = pad_hashdata(candidate.hashdata());
+        if tx_candidate.send((candidate, hashdata)).is_err() {
+            break;
+        }
+    }
+    debug!("keygen thread exited");
 }
