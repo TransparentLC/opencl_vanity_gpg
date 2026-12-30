@@ -1,4 +1,5 @@
 use clap::{Parser, ValueEnum};
+use pgp::types::KeyVersion;
 use std::sync::LazyLock;
 
 pub static ARGS: LazyLock<Args> = LazyLock::new(if cfg!(debug_assertions) {
@@ -11,9 +12,14 @@ pub static ARGS: LazyLock<Args> = LazyLock::new(if cfg!(debug_assertions) {
 #[command(version, about, long_about = None)]
 pub struct Args {
     /// Cipher suite of the vanity key
-    /// ed25519, ecdsa-****, rsa**** => Primary key
-    /// cv25519,  ecdh-****          => Subkey
-    /// Use gpg CLI for further editing of the key.
+    /// ed25519, ecdsa-****, rsa**** => V4 Primary key
+    /// cv25519,  ecdh-****          => V4 Subkey
+    /// mldsa65-ed25519, slhdsa-shake-128s
+    /// slhdsa-shake-128f            => V6 Primary key
+    /// mlkem768-x25519              => V6 Subkey
+    /// ed25519-v6                   => V6 non-PQC Primary key
+    /// cv25519-v6                   => V6 non-PQC Subkey
+    /// Use sq (Sequoia-PGP) CLI for further editing of the key.
     #[arg(short, long, default_value_t, value_enum, verbatim_doc_comment)]
     pub cipher_suite: CipherSuite,
 
@@ -21,7 +27,7 @@ pub struct Args {
     #[arg(short, long, default_value_t = String::from("Dummy <dummy@example.com>"))]
     pub user_id: String,
 
-    /// A pattern less than 40 chars for matching fingerprints
+    /// A pattern less than 40 chars (V4) or 64 chars (V6) for matching fingerprints
     /// > Format:
     /// * 0-9A-F are fixed, G-Z are wildcards
     /// * Other chars will be ignored
@@ -50,7 +56,12 @@ pub struct Args {
 
     /// Adjust it to maximum your device's usage
     #[arg(short, long)]
-    pub thread: Option<usize>,
+    pub gpu_thread: Option<usize>,
+
+    /// Increase this for keygen-bounded ciphers. Defaults to 1
+    /// Likely useful for: slhdsa-shake-128s, slhdsa-shake-128f
+    #[arg(short = 'j', long)]
+    pub cpu_thread: Option<usize>,
 
     /// Adjust it to maximum your device's usage
     #[arg(short, long, default_value_t = 1 << 9)]
@@ -105,7 +116,8 @@ impl Default for Args {
             filter: None,
             output: None,
             device: None,
-            thread: None,
+            gpu_thread: None,
+            cpu_thread: None,
             iteration: 512,
             timeout: None,
             oneshot: true,
@@ -123,6 +135,7 @@ impl Default for Args {
 #[derive(ValueEnum, Default, Clone, Copy, Debug)]
 #[clap(rename_all = "kebab_case")]
 pub enum CipherSuite {
+    // V4
     #[default]
     Ed25519,
     Cv25519,
@@ -135,4 +148,53 @@ pub enum CipherSuite {
     EcdsaP256,
     EcdsaP384,
     EcdsaP521,
+    // V6
+    Ed25519V6,
+    Cv25519V6,
+    #[value(name = "mldsa65-ed25519")]
+    MlDsa65Ed25519,
+    #[value(name = "slhdsa-shake-128s")]
+    SlhDsaShake128s,
+    #[value(name = "slhdsa-shake-128f")]
+    SlhDsaShake128f,
+    #[value(name = "mlkem768-x25519")]
+    MlKem768X25519,
+}
+
+impl CipherSuite {
+    /// Key version whose packet framing the suite's fingerprints use.
+    /// Exhaustive on purpose: a new suite must state its version here.
+    pub fn key_version(&self) -> KeyVersion {
+        match self {
+            CipherSuite::Ed25519
+            | CipherSuite::Cv25519
+            | CipherSuite::RSA2048
+            | CipherSuite::RSA3072
+            | CipherSuite::RSA4096
+            | CipherSuite::EcdhP256
+            | CipherSuite::EcdhP384
+            | CipherSuite::EcdhP521
+            | CipherSuite::EcdsaP256
+            | CipherSuite::EcdsaP384
+            | CipherSuite::EcdsaP521 => KeyVersion::V4,
+            CipherSuite::Ed25519V6
+            | CipherSuite::Cv25519V6
+            | CipherSuite::MlDsa65Ed25519
+            | CipherSuite::SlhDsaShake128s
+            | CipherSuite::SlhDsaShake128f
+            | CipherSuite::MlKem768X25519 => KeyVersion::V6,
+        }
+    }
+
+    /// Fingerprint width in bytes; fixed by the hash the key version uses
+    /// (RFC 9580 Table 12).
+    pub fn fingerprint_len(&self) -> usize {
+        match self.key_version() {
+            KeyVersion::V4 => 20,
+            KeyVersion::V6 => 32,
+            version => {
+                panic!("unsupported key version ({version:?}) when deriving fingerprint len")
+            }
+        }
+    }
 }

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, str::FromStr};
+use std::collections::HashMap;
 
 use anyhow::bail;
 
@@ -11,7 +11,7 @@ pub struct HashPattern {
 
 impl HashPattern {
     pub fn is_match(&self, hash: &[u8]) -> bool {
-        if hash.len() != 20 {
+        if hash.len() * 2 != self.pattern.len() {
             return false;
         }
 
@@ -38,12 +38,11 @@ impl HashPattern {
     }
 }
 
-impl FromStr for HashPattern {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
+impl HashPattern {
+    pub fn new(s: &str, len: usize) -> Result<Self, anyhow::Error> {
+        let width = len * 2;
         let pattern = match s.trim().replace(' ', "").to_ascii_uppercase() {
-            x if x.len() <= 40 => "*".repeat(40 - x.len()) + &x,
+            x if x.len() <= width => "*".repeat(width - x.len()) + &x,
             _ => bail!("Invalid pattern: {}", s),
         };
 
@@ -51,7 +50,7 @@ impl FromStr for HashPattern {
 
         // Handle fixed 0-9A-F
         let mut fixed_pos_count: usize = 0;
-        for i in 0..=4 {
+        for i in 0..pattern.len() / 8 {
             let mut mask = String::new();
             let mut value = String::new();
             let mut activated = false;
@@ -120,5 +119,29 @@ impl FromStr for HashPattern {
             filter,
             possibliity: (16f64).powi((fixed_pos_count + wildcard_pos_count) as i32),
         })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::HashPattern;
+
+    #[test]
+    fn pattern_generate() {
+        let p = HashPattern::new("A", 20).unwrap();
+        assert_eq!(p.pattern.len(), 40);
+        assert!(p.pattern.ends_with('A'));
+        let p = HashPattern::new("A", 32).unwrap();
+        assert_eq!(p.pattern.len(), 64);
+        assert!(p.pattern.ends_with('A'));
+    }
+
+    #[test]
+    fn pattern_length() {
+        assert!(HashPattern::new(&"A".repeat(41), 20).is_err());
+        assert!(HashPattern::new(&"A".repeat(65), 32).is_err());
+        let p = HashPattern::new(&"F".repeat(64), 32).unwrap();
+        assert!(p.filter.contains("h[5]"));
+        assert!(p.filter.contains("h[7]"));
     }
 }

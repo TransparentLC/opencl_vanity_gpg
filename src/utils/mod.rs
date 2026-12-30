@@ -12,9 +12,9 @@ use indicatif_log_bridge::LogWrapper;
 pub use pattern::HashPattern;
 pub use vanity_key::VanityCandidate;
 
-/// Do SHA-1 padding manually
-/// A SHA-1 block is 512 bit, so the output Vec<u32> length is a multiple of 16
-pub fn manually_prepare_sha1(hashdata: Vec<u8>) -> Vec<u32> {
+/// Apply FIPS 180-4 §5.1.1 padding (0x80, zeros, 64-bit BE bit length)
+/// SHA-1 and SHA-256 both uses 512-bit blocks so use the same function
+pub fn pad_hashdata(hashdata: Vec<u8>) -> Vec<u32> {
     // Length after padding
     // Fill with 0x80 0x00 ... to 448 mod 512 bit, which is 56 mod 64 bytes
     // plus u64's 8 bytes, the length is a multiple of 64
